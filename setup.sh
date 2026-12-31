@@ -1250,6 +1250,11 @@ task_install_claude_code() {
 # TASK: SETUP POSTGRESQL
 # =============================================================================
 
+# Print the PostgreSQL version of a container or image (works when stopped)
+postgres_version() {
+    docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$1" | sed -n 's/^PG_VERSION=//p'
+}
+
 task_setup_postgresql() {
     log_task "Setting up PostgreSQL Docker container"
 
@@ -1264,6 +1269,16 @@ task_setup_postgresql() {
         if ! docker ps --format '{{.Names}}' | grep -q "^postgres$"; then
             docker start postgres
             log_info "Started existing PostgreSQL container"
+        fi
+
+        # Pulling a new image does not upgrade a container that already exists
+        local running_version latest_version
+        running_version=$(postgres_version postgres)
+        latest_version=$(postgres_version postgres:latest)
+        if [[ "$running_version" != "$latest_version" ]]; then
+            log_warning "PostgreSQL container is on $running_version, latest is $latest_version. Back up with pg_dumpall before recreating it"
+        else
+            log_info "PostgreSQL is up to date ($running_version)"
         fi
     else
         # Create and start container
