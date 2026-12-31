@@ -955,9 +955,18 @@ system_check() {
     echo ""
 
     # rpi-connect status check
-    log_action "Checking rpi-connect status"
+    # Another account may be the one running it, so check that one if so
+    local connect_user connect_dir
+    connect_user=$(ps -C rpi-connectd -o user:32= | awk -v me="$USER" '$1 != me && $1 != "root" {print $1; exit}')
+    connect_user=${connect_user:-$USER}
+    connect_dir="/run/user/$(id -u "$connect_user")"
+
+    log_action "Checking rpi-connect status for $connect_user"
     local rpi_status
-    if ! rpi_status=$(rpi-connect status 2>&1); then
+    if ! rpi_status=$(sudo -u "$connect_user" timeout 10 env \
+        "XDG_RUNTIME_DIR=$connect_dir" \
+        "DBUS_SESSION_BUS_ADDRESS=unix:path=$connect_dir/bus" \
+        rpi-connect status 2>&1); then
         log_error "Failed to get rpi-connect status"
         echo "$rpi_status" | indent_output
         exit 1
@@ -992,11 +1001,11 @@ system_check() {
 
     # Linger check
     log_action "Checking linger status"
-    if loginctl show-user "$USER" --property=Linger 2>/dev/null | grep -q "Linger=yes"; then
-        log_success "Linger is enabled for $USER"
+    if loginctl show-user "$connect_user" --property=Linger 2>/dev/null | grep -q "Linger=yes"; then
+        log_success "Linger is enabled for $connect_user"
     else
-        log_error "Linger is not enabled for $USER"
-        echo "  Enable with: sudo loginctl enable-linger $USER"
+        log_error "Linger is not enabled for $connect_user"
+        echo "  Enable with: sudo loginctl enable-linger $connect_user"
         exit 1
     fi
 
