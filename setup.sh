@@ -43,6 +43,8 @@ APT_OPTIONS=(
     -y
     -o Dpkg::Options::=--force-confdef
     -o Dpkg::Options::=--force-confold
+    # Wait up to 10 minutes if another process is installing packages
+    -o DPkg::Lock::Timeout=600
 )
 
 # =============================================================================
