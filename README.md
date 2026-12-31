@@ -27,15 +27,16 @@ curl -sL https://raw.githubusercontent.com/MannyPeterson/setup/master/setup.sh |
 
 | Category | Configuration |
 |----------|---------------|
-| **System** | Locale (en_US.UTF-8), Timezone (America/Chicago), GPU memory (16MB) |
-| **Packages** | build-essential, cmake, make, gh, jq, vim, git, tree, openjdk-21-jdk-headless, powerline |
+| **System** | Locale (en_US.UTF-8), Timezone (America/Chicago) |
+| **Packages** | build-essential, cmake, make, gh, jq, vim, git, tree, curl, wget, unzip, openjdk-21-jdk-headless, powerline, powerline-gitstatus |
 | **SSH** | Key-only authentication, root login disabled, empty passwords disabled |
-| **Security** | Sudo requires password |
-| **Interfaces** | SSH enabled; SPI, I2C, Serial, 1-Wire, Remote GPIO disabled |
+| **Security** | Sudo requires password (skipped if your account has none) |
+| **Interfaces** | SSH enabled; SPI, I2C, Serial, 1-Wire disabled |
+| **Raspberry Pi Connect** | Connect Lite enabled for your user, kept running when logged out |
 | **Docker** | Installed and configured, user added to docker group |
 | **Gradle** | Latest version installed to ~/gradle |
 | **Claude Code** | Installed via official installer |
-| **PostgreSQL** | Docker container created and started |
+| **PostgreSQL** | Latest version in a Docker container, starts on boot, reachable from the Pi only |
 | **Shell** | Powerline prompt, PATH configured for ~/bin and ~/gradle/bin |
 
 ## Post-Installation
@@ -43,8 +44,9 @@ curl -sL https://raw.githubusercontent.com/MannyPeterson/setup/master/setup.sh |
 After the script completes:
 
 1. **Log out and back in** for group changes to take effect
-2. **Reboot** to apply GPU memory and kernel changes
-3. Run `sm list` to see available services
+2. **Reboot** to apply kernel and interface changes
+3. Run `rpi-connect signin` (without sudo) to link the Pi to your Raspberry Pi ID
+4. Run `sm list` to see available services
 
 ## Service Manager
 
@@ -55,11 +57,24 @@ sm postgres start    # Start PostgreSQL container
 sm postgres stop     # Stop PostgreSQL container
 sm postgres status   # Check if running
 sm postgres info     # Show connection details
-sm postgres psql     # Connect via psql client
+sm postgres query "SELECT version();"   # Run a SQL query
 sm gradle status     # Check Gradle daemon status
+sm check             # Update packages, check Raspberry Pi Connect
 sm list              # List all services
 sm help              # Show help
 ```
+
+### PostgreSQL
+
+The password is generated on first use and shown by `sm postgres info`. Data is kept in the `postgres-data` Docker volume.
+
+PostgreSQL only accepts connections from the Pi itself. To use it from another computer, open an SSH tunnel and connect to `localhost:5432`:
+
+```bash
+ssh -L 5432:localhost:5432 user@mypi
+```
+
+Re-running the script does not upgrade or replace an existing container. It prints a warning if yours is out of date or open to the network. Export your data with `pg_dumpall` before recreating it.
 
 ## Notes
 

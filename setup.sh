@@ -16,7 +16,6 @@ set -euo pipefail
 LOCALE="en_US.UTF-8"
 TIMEZONE="America/Chicago"
 WIFI_COUNTRY="US"
-GPU_MEMORY=16
 SSH_PUBLIC_KEY="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDnAsDLyZP/rvE1b7grIV/FytptctB7W8Z7z8SzNjiSP"
 
 APT_PACKAGES=(
@@ -37,6 +36,15 @@ APT_PACKAGES=(
     unzip
 )
 
+# Never prompt: when piped from curl there is no terminal to answer on.
+# Config files you have changed are kept.
+export DEBIAN_FRONTEND=noninteractive
+APT_OPTIONS=(
+    -y
+    -o Dpkg::Options::=--force-confdef
+    -o Dpkg::Options::=--force-confold
+)
+
 # =============================================================================
 # GLOBAL VARIABLES
 # =============================================================================
@@ -45,7 +53,7 @@ TARGET_USER="${SUDO_USER:-}"
 TARGET_HOME=""
 HOSTNAME_PARAM=""
 TASKS_COMPLETED=0
-TASKS_TOTAL=21
+TASKS_TOTAL=20
 WARNINGS=()
 
 # =============================================================================
@@ -218,10 +226,10 @@ task_system_update() {
     log_task "Updating system packages"
 
     log_info "Running apt update..."
-    apt update -y
+    apt-get update
 
     log_info "Running apt full-upgrade..."
-    apt full-upgrade -y
+    apt-get "${APT_OPTIONS[@]}" full-upgrade
 
     log_success "System packages updated"
 }
@@ -301,40 +309,6 @@ task_set_hostname() {
 }
 
 # =============================================================================
-# TASK: SET GPU MEMORY
-# =============================================================================
-
-task_set_gpu_memory() {
-    log_task "Setting GPU memory to ${GPU_MEMORY}MB (headless optimization)"
-
-    local config_file="/boot/firmware/config.txt"
-
-    # Check for older path
-    if [[ ! -f "$config_file" ]]; then
-        config_file="/boot/config.txt"
-    fi
-
-    if [[ ! -f "$config_file" ]]; then
-        log_warning "Could not find config.txt"
-        return
-    fi
-
-    if grep -q "^gpu_mem=$GPU_MEMORY" "$config_file"; then
-        log_skip "GPU memory already set to ${GPU_MEMORY}MB"
-        return
-    fi
-
-    # Remove existing gpu_mem line if present
-    sed -i '/^gpu_mem=/d' "$config_file"
-
-    # Add new setting
-    echo "gpu_mem=$GPU_MEMORY" >> "$config_file"
-
-    log_success "GPU memory set to ${GPU_MEMORY}MB"
-    log_warning "Reboot required for GPU memory change to take effect"
-}
-
-# =============================================================================
 # TASK: SET WIFI COUNTRY
 # =============================================================================
 
@@ -381,10 +355,6 @@ task_disable_interfaces() {
     log_info "Disabling 1-Wire..."
     raspi-config nonint do_onewire 1 2>/dev/null || true
 
-    # Disable Remote GPIO
-    log_info "Disabling Remote GPIO..."
-    raspi-config nonint do_rgpio 1 2>/dev/null || true
-
     # Ensure SSH is enabled (0 = enable)
     log_info "Ensuring SSH is enabled..."
     raspi-config nonint do_ssh 0 2>/dev/null || true
@@ -415,7 +385,7 @@ task_install_packages() {
     fi
 
     log_info "Installing: ${packages_to_install[*]}"
-    apt install -y "${packages_to_install[@]}"
+    apt-get "${APT_OPTIONS[@]}" install "${packages_to_install[@]}"
 
     log_success "Packages installed"
 }
@@ -427,20 +397,38 @@ task_install_packages() {
 task_enable_rpi_connect() {
     log_task "Enabling Raspberry Pi Connect LITE"
 
-    # Enable rpi-connect if not already enabled
-    if ! systemctl is-enabled --quiet rpi-connect-user@"$TARGET_USER".service 2>/dev/null; then
-        rpi-connect on
-        log_success "rpi-connect enabled"
-    else
-        log_skip "rpi-connect already enabled"
-    fi
-
-    # Enable linger for user if not already enabled
+    # Connect is a per-user service, so it needs the user's own systemd
+    # instance. Lingering starts that now and keeps it running when logged out.
     if [[ "$(loginctl show-user "$TARGET_USER" --property=Linger 2>/dev/null)" != "Linger=yes" ]]; then
         loginctl enable-linger "$TARGET_USER"
         log_success "Linger enabled for $TARGET_USER"
     else
         log_skip "Linger already enabled for $TARGET_USER"
+    fi
+
+    local runtime_dir
+    runtime_dir="/run/user/$(id -u "$TARGET_USER")"
+    local user_env=(
+        "XDG_RUNTIME_DIR=$runtime_dir"
+        "DBUS_SESSION_BUS_ADDRESS=unix:path=$runtime_dir/bus"
+    )
+
+    local _
+    for _ in {1..10}; do
+        [[ -S "$runtime_dir/bus" ]] && break
+        sleep 1
+    done
+
+    if run_as_user env "${user_env[@]}" rpi-connect on; then
+        log_success "rpi-connect enabled for $TARGET_USER"
+    else
+        log_warning "Could not enable rpi-connect. Log in as $TARGET_USER and run 'rpi-connect on'"
+    fi
+
+    local status
+    status=$(run_as_user env "${user_env[@]}" rpi-connect status 2>&1 || true)
+    if [[ "$status" != *"Signed in: yes"* ]]; then
+        log_warning "rpi-connect is not signed in. Run 'rpi-connect signin' as $TARGET_USER (without sudo)"
     fi
 }
 
@@ -498,10 +486,35 @@ task_configure_ssh() {
         echo "PermitEmptyPasswords no" >> "$sshd_config"
     fi
 
-    # Restart SSH service
-    systemctl restart sshd
+    # sshd uses the first value it reads, and files in sshd_config.d are read
+    # before the main file. cloud-init writes 50-cloud-init.conf there, so ours
+    # has to sort ahead of it.
+    local dropin="/etc/ssh/sshd_config.d/00-setup.conf"
+    mkdir -p "$(dirname "$dropin")"
+    cat > "$dropin" << 'SSHD_EOF'
+# Written by the Raspberry Pi setup script
+PermitRootLogin no
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitEmptyPasswords no
+SSHD_EOF
+    chmod 644 "$dropin"
 
-    log_success "SSH configured and hardened"
+    # Check the configuration before restarting, so a mistake can't lock us out
+    if ! sshd -t; then
+        rm -f "$dropin"
+        log_error "Invalid SSH configuration, SSH was not restarted"
+        exit 1
+    fi
+    systemctl restart ssh
+
+    local effective
+    effective=$(sshd -T)
+    if grep -qx "passwordauthentication no" <<< "$effective"; then
+        log_success "SSH configured and hardened"
+    else
+        log_warning "SSH still accepts passwords. Check /etc/ssh/sshd_config.d"
+    fi
 }
 
 # =============================================================================
@@ -511,30 +524,36 @@ task_configure_ssh() {
 task_configure_sudo() {
     log_task "Configuring sudo to require password"
 
-    local sudoers_dir="/etc/sudoers.d"
-    local nopasswd_file="$sudoers_dir/010_pi-nopasswd"
-    local nopasswd_file2="$sudoers_dir/010_${TARGET_USER}-nopasswd"
-
-    # Remove nopasswd files if they exist
-    if [[ -f "$nopasswd_file" ]]; then
-        rm -f "$nopasswd_file"
-        log_info "Removed $nopasswd_file"
+    # Without a usable password, requiring one would remove all sudo access
+    local password_state
+    password_state=$(passwd -S "$TARGET_USER" | awk '{print $2}')
+    if [[ "$password_state" != "P" ]]; then
+        log_warning "$TARGET_USER has no password, so sudo was left unchanged. Run 'sudo passwd $TARGET_USER', then run this script again"
+        return
     fi
 
-    if [[ -f "$nopasswd_file2" ]]; then
-        rm -f "$nopasswd_file2"
-        log_info "Removed $nopasswd_file2"
+    # Make sure sudo access doesn't depend on the files removed below
+    if check_idempotent user_in_group "$TARGET_USER" "sudo"; then
+        usermod -aG sudo "$TARGET_USER"
+        log_info "Added $TARGET_USER to sudo group"
     fi
 
-    # Check for any other nopasswd configurations
-    for f in "$sudoers_dir"/*nopasswd*; do
+    # Raspberry Pi OS uses *nopasswd*, cloud-init uses 90-cloud-init-users
+    local f
+    for f in /etc/sudoers.d/*nopasswd* /etc/sudoers.d/90-cloud-init-users; do
         if [[ -f "$f" ]]; then
             rm -f "$f"
             log_info "Removed $f"
         fi
     done
 
-    log_success "Sudo configured to require password"
+    local rules
+    rules=$(sudo -l -U "$TARGET_USER")
+    if [[ "$rules" == *NOPASSWD* ]]; then
+        log_warning "Some sudo commands still need no password. Check 'sudo -l'"
+    else
+        log_success "Sudo configured to require password"
+    fi
 }
 
 # =============================================================================
@@ -637,8 +656,9 @@ set -euo pipefail
 # =============================================================================
 
 VERBOSE=false
-POSTGRES_PASSWORD="monkey"
 POSTGRES_CONTAINER="postgres"
+POSTGRES_VOLUME="postgres-data"
+POSTGRES_PASSWORD_FILE="$HOME/.config/sm/postgres-password"
 GRADLE_HOME="$HOME/gradle"
 
 # Service registry (associative arrays)
@@ -748,17 +768,49 @@ register_service() {
 # Add new services using register_service() - it's that simple!
 # =============================================================================
 
+# Start PostgreSQL, creating the container on first use
+_postgres_start() {
+    if docker container inspect "$POSTGRES_CONTAINER" &>/dev/null; then
+        docker start "$POSTGRES_CONTAINER"
+        return
+    fi
+
+    # The password is generated once and reused if the container is recreated
+    if [[ ! -s "$POSTGRES_PASSWORD_FILE" ]]; then
+        mkdir -p "$(dirname "$POSTGRES_PASSWORD_FILE")" || return 1
+        (umask 077 && od -An -N16 -tx1 /dev/urandom | tr -d ' \n' > "$POSTGRES_PASSWORD_FILE") || return 1
+    fi
+
+    # Only reachable from this machine; use an SSH tunnel for remote access
+    docker run -d \
+        --name "$POSTGRES_CONTAINER" \
+        --restart unless-stopped \
+        -e POSTGRES_PASSWORD="$(cat "$POSTGRES_PASSWORD_FILE")" \
+        -p 127.0.0.1:5432:5432 \
+        -v "$POSTGRES_VOLUME:/var/lib/postgresql" \
+        postgres:latest
+}
+
 # Custom function for PostgreSQL info
 _postgres_info() {
+    # Ask the container, since older ones predate the password file
+    local password
+    password=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$POSTGRES_CONTAINER" 2>/dev/null | sed -n 's/^POSTGRES_PASSWORD=//p') || true
+    if [[ -z "$password" ]]; then
+        log_error "PostgreSQL has not been created yet"
+        echo "Run 'sm postgres start' first"
+        exit 1
+    fi
+
     echo "Connection Details:"
     echo "  Host: localhost"
     echo "  Port: 5432"
     echo "  User: postgres"
-    echo "  Password: $POSTGRES_PASSWORD"
+    echo "  Password: $password"
     echo "  Database: postgres"
     echo ""
     echo "Connection String:"
-    echo "  postgresql://postgres:${POSTGRES_PASSWORD}@localhost:5432/postgres"
+    echo "  postgresql://postgres:${password}@localhost:5432/postgres"
 }
 
 # Custom function for PostgreSQL query
@@ -781,7 +833,7 @@ _postgres_query() {
 
 # --- Register PostgreSQL Service ---
 register_service "postgres" "PostgreSQL" \
-    start_cmd="if docker ps -a --format '{{.Names}}' | grep -q '^${POSTGRES_CONTAINER}\$'; then docker start '$POSTGRES_CONTAINER'; else docker run -d --name '$POSTGRES_CONTAINER' -e POSTGRES_PASSWORD='$POSTGRES_PASSWORD' -p 5432:5432 postgres:latest; fi" \
+    start_cmd="_postgres_start" \
     stop_cmd="docker stop '$POSTGRES_CONTAINER'" \
     status_cmd="docker ps -q -f name='^${POSTGRES_CONTAINER}\$' | grep ." \
     info_func="_postgres_info" \
@@ -1181,13 +1233,16 @@ task_install_gradle() {
     # Get latest version from API
     log_info "Fetching latest Gradle version..."
     local gradle_json
-    gradle_json=$(curl -s https://services.gradle.org/versions/current)
+    gradle_json=$(curl -fsSL https://services.gradle.org/versions/current)
 
     local gradle_version
     gradle_version=$(echo "$gradle_json" | jq -r '.version')
 
     local gradle_url
     gradle_url=$(echo "$gradle_json" | jq -r '.downloadUrl')
+
+    local gradle_checksum
+    gradle_checksum=$(echo "$gradle_json" | jq -r '.checksum')
 
     log_info "Latest Gradle version: $gradle_version"
 
@@ -1202,25 +1257,23 @@ task_install_gradle() {
         log_info "Upgrading Gradle from $installed_version to $gradle_version"
     fi
 
-    # Download Gradle
-    log_info "Downloading Gradle $gradle_version..."
-    curl -sL "$gradle_url" -o /tmp/gradle.zip
+    # Download, verify and extract before touching the existing installation
+    # (/var/tmp because /tmp is held in memory on trixie)
+    local work_dir
+    work_dir=$(mktemp -d /var/tmp/gradle-install.XXXXXX)
 
-    # Remove old installation if exists
-    if [[ -d "$gradle_dir" ]]; then
-        rm -rf "$gradle_dir"
+    log_info "Downloading Gradle $gradle_version..."
+    if ! curl -fsSL "$gradle_url" -o "$work_dir/gradle.zip" ||
+        ! echo "$gradle_checksum  $work_dir/gradle.zip" | sha256sum --check --quiet ||
+        ! unzip -q "$work_dir/gradle.zip" -d "$work_dir"; then
+        rm -rf "$work_dir"
+        log_warning "Gradle download failed or was corrupt. Any existing installation was kept"
+        return
     fi
 
-    # Extract
-    log_info "Extracting Gradle..."
-    mkdir -p "$gradle_dir"
-    unzip -q /tmp/gradle.zip -d /tmp
-
-    # Move contents to gradle directory
-    mv /tmp/gradle-${gradle_version}/* "$gradle_dir/"
-
-    # Cleanup
-    rm -rf /tmp/gradle.zip /tmp/gradle-${gradle_version}
+    rm -rf "$gradle_dir"
+    mv "$work_dir/gradle-$gradle_version" "$gradle_dir"
+    rm -rf "$work_dir"
 
     # Set ownership
     chown -R "$TARGET_USER:$TARGET_USER" "$gradle_dir"
@@ -1235,7 +1288,8 @@ task_install_gradle() {
 task_install_claude_code() {
     log_task "Installing Claude Code"
 
-    if command -v claude &>/dev/null; then
+    # Installed per user, so it is not on root's PATH
+    if [[ -x "$TARGET_HOME/.local/bin/claude" ]]; then
         log_skip "Claude Code already installed"
         return
     fi
@@ -1262,14 +1316,11 @@ task_setup_postgresql() {
     log_info "Pulling postgres:latest image..."
     docker pull postgres:latest
 
-    # Check if container exists
-    if docker ps -a --format '{{.Names}}' | grep -q "^postgres$"; then
+    if docker container inspect postgres &>/dev/null; then
         log_info "PostgreSQL container already exists"
-        # Start if not running
-        if ! docker ps --format '{{.Names}}' | grep -q "^postgres$"; then
-            docker start postgres
-            log_info "Started existing PostgreSQL container"
-        fi
+
+        # Containers made by older versions of this script had no restart policy
+        docker update --restart unless-stopped postgres >/dev/null
 
         # Pulling a new image does not upgrade a container that already exists
         local running_version latest_version
@@ -1280,19 +1331,32 @@ task_setup_postgresql() {
         else
             log_info "PostgreSQL is up to date ($running_version)"
         fi
-    else
-        # Create and start container
-        log_info "Creating PostgreSQL container..."
-        docker run -d \
-            --name postgres \
-            -e POSTGRES_PASSWORD=monkey \
-            -p 5432:5432 \
-            postgres:latest
+
+        # The published address can't be changed on an existing container
+        local bindings
+        bindings=$(docker inspect -f '{{json .HostConfig.PortBindings}}' postgres)
+        if [[ "$bindings" != *'"HostIp":"127.0.0.1"'* ]]; then
+            log_warning "PostgreSQL container accepts connections from the network, and older ones use a password published in this repo. Back up with pg_dumpall, then recreate it"
+        fi
     fi
 
-    # Wait for container to be ready
+    # The service manager owns how the container is created
+    run_as_user "$TARGET_HOME/bin/sm" postgres start
+
     log_info "Waiting for PostgreSQL to be ready..."
-    sleep 5
+    local ready=false _
+    for _ in {1..60}; do
+        # Over TCP, because the temporary server used during setup has none
+        if docker exec postgres pg_isready -q -h 127.0.0.1 -U postgres; then
+            ready=true
+            break
+        fi
+        sleep 1
+    done
+    if [[ "$ready" != "true" ]]; then
+        log_warning "PostgreSQL did not become ready. Check 'docker logs postgres'"
+        return
+    fi
 
     log_success "PostgreSQL container running"
 }
@@ -1333,10 +1397,10 @@ task_final_cleanup() {
     log_task "Final cleanup"
 
     log_info "Running apt autoremove..."
-    apt autoremove -y
+    apt-get "${APT_OPTIONS[@]}" autoremove
 
     log_info "Running apt clean..."
-    apt clean
+    apt-get clean
 
     log_success "Cleanup complete"
 }
@@ -1363,7 +1427,7 @@ show_summary() {
     echo "  Docker:       $(docker --version 2>/dev/null | cut -d' ' -f3 | tr -d ',' || echo 'Not found')"
     echo "  Gradle:       $("$TARGET_HOME/gradle/bin/gradle" --version 2>/dev/null | grep "^Gradle" | awk '{print $2}' || echo 'Not found')"
     echo "  Java:         $(java --version 2>/dev/null | head -1 || echo 'Not found')"
-    echo "  Claude Code:  $(command -v claude &>/dev/null && echo 'Installed' || echo 'Not found')"
+    echo "  Claude Code:  $([[ -x "$TARGET_HOME/.local/bin/claude" ]] && echo 'Installed' || echo 'Not found')"
     echo ""
     echo "Configuration:"
     echo "  Locale:       $LOCALE"
@@ -1384,7 +1448,7 @@ show_summary() {
 
     echo "Next Steps:"
     echo "  1. Log out and log back in for group changes to take effect"
-    echo "  2. Reboot to apply GPU memory and kernel changes"
+    echo "  2. Reboot to apply kernel and interface changes"
     echo "  3. Run 'sm list' to see available services"
     echo ""
     echo "============================================================================="
@@ -1404,7 +1468,6 @@ main() {
     task_set_locale
     task_set_timezone
     task_set_hostname
-    task_set_gpu_memory
     task_set_wifi_country
     task_disable_interfaces
     task_install_packages
