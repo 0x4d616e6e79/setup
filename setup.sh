@@ -394,6 +394,13 @@ task_install_packages() {
 # TASK: ENABLE RASPBERRY PI CONNECT LITE
 # =============================================================================
 
+# Takes the environment needed to reach the user's services
+rpi_connect_signed_in() {
+    local status
+    status=$(run_as_user env "$@" rpi-connect status 2>&1) || return 1
+    [[ "$status" == *"Signed in: yes"* ]]
+}
+
 task_enable_rpi_connect() {
     log_task "Enabling Raspberry Pi Connect LITE"
 
@@ -419,17 +426,28 @@ task_enable_rpi_connect() {
         sleep 1
     done
 
-    if run_as_user env "${user_env[@]}" rpi-connect on; then
-        log_success "rpi-connect enabled for $TARGET_USER"
-    else
-        log_warning "Could not enable rpi-connect. Log in as $TARGET_USER and run 'rpi-connect on'"
+    if rpi_connect_signed_in "${user_env[@]}"; then
+        log_skip "rpi-connect is on and signed in"
+        return
     fi
 
-    local status
-    status=$(run_as_user env "${user_env[@]}" rpi-connect status 2>&1 || true)
-    if [[ "$status" != *"Signed in: yes"* ]]; then
-        log_warning "rpi-connect is not signed in. Run 'rpi-connect signin' as $TARGET_USER (without sudo)"
+    if ! run_as_user env "${user_env[@]}" rpi-connect on; then
+        log_warning "Could not enable rpi-connect. Log in as $TARGET_USER and run 'rpi-connect on'"
+        return
     fi
+    log_success "rpi-connect enabled for $TARGET_USER"
+
+    # A device set up in Raspberry Pi Imager signs itself in once Connect is
+    # running, so give it time before asking for a manual sign-in
+    log_info "Waiting up to 30 seconds for rpi-connect to sign in..."
+    for _ in {1..15}; do
+        if rpi_connect_signed_in "${user_env[@]}"; then
+            log_success "rpi-connect is signed in"
+            return
+        fi
+        sleep 2
+    done
+    log_warning "rpi-connect is not signed in. Run 'rpi-connect signin' as $TARGET_USER (without sudo)"
 }
 
 # =============================================================================

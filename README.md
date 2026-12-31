@@ -45,7 +45,7 @@ After the script completes:
 
 1. **Log out and back in** for group changes to take effect
 2. **Reboot** to apply kernel and interface changes
-3. Run `rpi-connect signin` (without sudo) to link the Pi to your Raspberry Pi ID
+3. If the script warned that Raspberry Pi Connect is not signed in, run `rpi-connect signin` (without sudo). Devices set up for Connect in Raspberry Pi Imager sign themselves in
 4. Run `sm list` to see available services
 
 ## Service Manager
