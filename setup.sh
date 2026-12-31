@@ -399,12 +399,21 @@ task_install_packages() {
 # Takes the environment needed to reach the user's services
 rpi_connect_signed_in() {
     local status
-    status=$(run_as_user env "$@" rpi-connect status 2>&1) || return 1
+    status=$(run_as_user timeout 5 env "$@" rpi-connect status 2>&1 < /dev/null) || return 1
     [[ "$status" == *"Signed in: yes"* ]]
 }
 
 task_enable_rpi_connect() {
     log_task "Enabling Raspberry Pi Connect LITE"
+
+    # Connect links the Pi, not the user, so one account running it is enough
+    local owner
+    for owner in $(ps -C rpi-connectd -o user:32= | sort -u); do
+        if [[ "$owner" != "$TARGET_USER" && "$owner" != "root" ]]; then
+            log_info "rpi-connect already runs as $owner, skipping"
+            return
+        fi
+    done
 
     # Connect is a per-user service, so it needs the user's own systemd
     # instance. Lingering starts that now and keeps it running when logged out.
@@ -433,7 +442,7 @@ task_enable_rpi_connect() {
         return
     fi
 
-    if ! run_as_user env "${user_env[@]}" rpi-connect on; then
+    if ! run_as_user timeout 30 env "${user_env[@]}" rpi-connect on < /dev/null; then
         log_warning "Could not enable rpi-connect. Log in as $TARGET_USER and run 'rpi-connect on'"
         return
     fi
@@ -442,12 +451,12 @@ task_enable_rpi_connect() {
     # A device set up in Raspberry Pi Imager signs itself in once Connect is
     # running, so give it time before asking for a manual sign-in
     log_info "Waiting up to 30 seconds for rpi-connect to sign in..."
-    for _ in {1..15}; do
+    for _ in {1..10}; do
         if rpi_connect_signed_in "${user_env[@]}"; then
             log_success "rpi-connect is signed in"
             return
         fi
-        sleep 2
+        sleep 3
     done
     log_warning "rpi-connect is not signed in. Run 'rpi-connect signin' as $TARGET_USER (without sudo)"
 }
