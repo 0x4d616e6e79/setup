@@ -14,13 +14,13 @@ A configuration script that takes a fresh Raspberry Pi OS Lite (64-bit) installa
 ### Basic
 
 ```bash
-curl -sL https://raw.githubusercontent.com/MannyPeterson/setup/master/setup.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/0x4d616e6e79/setup/master/setup.sh | sudo bash
 ```
 
 ### With Custom Hostname
 
 ```bash
-curl -sL https://raw.githubusercontent.com/MannyPeterson/setup/master/setup.sh | sudo bash -s -- --hostname mypi
+curl -fsSL https://raw.githubusercontent.com/0x4d616e6e79/setup/master/setup.sh | sudo bash -s -- --hostname mypi
 ```
 
 ## What Gets Configured

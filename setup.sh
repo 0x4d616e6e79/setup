@@ -3,8 +3,8 @@
 # Raspberry Pi OS Lite Configuration Script
 # Configures a fresh Raspberry Pi OS Lite (64-bit) installation
 #
-# Usage: curl -sL https://raw.githubusercontent.com/USER/REPO/main/setup.sh | sudo bash
-#        curl -sL https://raw.githubusercontent.com/USER/REPO/main/setup.sh | sudo bash -s -- --hostname mypi
+# Usage: curl -fsSL https://raw.githubusercontent.com/0x4d616e6e79/setup/master/setup.sh | sudo bash
+#        curl -fsSL https://raw.githubusercontent.com/0x4d616e6e79/setup/master/setup.sh | sudo bash -s -- --hostname mypi
 #
 
 set -euo pipefail
@@ -45,6 +45,15 @@ APT_OPTIONS=(
     -o Dpkg::Options::=--force-confold
     # Wait up to 10 minutes if another process is installing packages
     -o DPkg::Lock::Timeout=600
+)
+
+# 'apt-get update' ignores that timeout and fails at once if these are in use,
+# also when Docker's installer runs it
+APT_LOCKS=(
+    /var/lib/apt/lists/lock
+    /var/cache/apt/archives/lock
+    /var/lib/dpkg/lock-frontend
+    /var/lib/dpkg/lock
 )
 
 # =============================================================================
@@ -133,6 +142,23 @@ check_idempotent() {
 
 run_as_user() {
     sudo -u "$TARGET_USER" "$@"
+}
+
+# The first boot and the daily update timers use apt too: wait up to 10 minutes
+wait_for_apt() {
+    command -v fuser &>/dev/null || return 0
+
+    local waited=0
+    while fuser -s "${APT_LOCKS[@]}" 2>/dev/null; do
+        if [[ $waited -eq 0 ]]; then
+            log_info "Waiting for another package installation to finish..."
+        elif [[ $waited -ge 600 ]]; then
+            log_warning "Another process has been using apt for 10 minutes, trying anyway"
+            return 0
+        fi
+        sleep 5
+        waited=$((waited + 5))
+    done
 }
 
 # =============================================================================
@@ -228,6 +254,7 @@ task_system_update() {
     log_task "Updating system packages"
 
     log_info "Running apt update..."
+    wait_for_apt
     apt-get update
 
     log_info "Running apt full-upgrade..."
@@ -633,7 +660,7 @@ task_install_gitconfig() {
     cat > "$gitconfig" << 'GITCONFIG_EOF'
 [user]
 	name = Manny Peterson
-	email = 12462046+MannyPeterson@users.noreply.github.com
+	email = 12462046+0x4d616e6e79@users.noreply.github.com
 [core]
 	eol = lf
 [init]
@@ -1237,6 +1264,7 @@ task_install_docker() {
         curl -fsSL https://get.docker.com -o /tmp/install-docker.sh
 
         log_info "Running Docker installation..."
+        wait_for_apt
         sh /tmp/install-docker.sh
 
         rm -f /tmp/install-docker.sh
