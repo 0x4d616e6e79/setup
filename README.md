@@ -28,7 +28,7 @@ curl -fsSL https://raw.githubusercontent.com/0x4d616e6e79/setup/master/setup.sh 
 | Category | Configuration |
 |----------|---------------|
 | **System** | Locale (en_US.UTF-8), Timezone (America/Chicago) |
-| **Packages** | build-essential, cmake, make, gh, jq, vim, git, tree, curl, wget, unzip, openjdk-21-jdk-headless, powerline, powerline-gitstatus |
+| **Packages** | build-essential, cmake, make, gh, jq, vim, git, tree, curl, wget, unzip, openjdk-21-jdk-headless, powerline, powerline-gitstatus, tmux |
 | **SSH** | Key-only authentication, root login disabled, empty passwords disabled |
 | **Security** | Sudo requires password (skipped if your account has none) |
 | **Interfaces** | SSH enabled; SPI, I2C, Serial, 1-Wire disabled |
@@ -36,6 +36,7 @@ curl -fsSL https://raw.githubusercontent.com/0x4d616e6e79/setup/master/setup.sh 
 | **Docker** | Installed and configured, user added to docker group |
 | **Gradle** | Latest version installed to ~/gradle |
 | **Claude Code** | Installed via official installer |
+| **tmux** | Shift+Enter and desktop notifications set up for Claude Code in ~/.tmux.conf (existing settings kept) |
 | **PostgreSQL** | Latest version in a Docker container, starts on boot, reachable from the Pi only |
 | **Shell** | Powerline prompt, PATH configured for ~/bin and ~/gradle/bin |
 

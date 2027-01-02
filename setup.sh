@@ -31,6 +31,7 @@ APT_PACKAGES=(
     git
     powerline
     powerline-gitstatus
+    tmux
     curl
     wget
     unzip
@@ -64,7 +65,7 @@ TARGET_USER="${SUDO_USER:-}"
 TARGET_HOME=""
 HOSTNAME_PARAM=""
 TASKS_COMPLETED=0
-TASKS_TOTAL=20
+TASKS_TOTAL=21
 WARNINGS=()
 
 # =============================================================================
@@ -672,6 +673,46 @@ BASHRC_EOF
     chown "$TARGET_USER:$TARGET_USER" "$bashrc"
 
     log_success ".bashrc configured"
+}
+
+# =============================================================================
+# TASK: CONFIGURE TMUX
+# =============================================================================
+
+task_configure_tmux() {
+    log_task "Configuring tmux for Claude Code"
+
+    local tmux_conf="$TARGET_HOME/.tmux.conf"
+    local marker="# === Raspberry Pi Setup Script Additions ==="
+
+    if grep -qF "$marker" "$tmux_conf" 2>/dev/null; then
+        log_skip ".tmux.conf already configured"
+        return
+    fi
+
+    # Appended, so settings you already have are kept.
+    # From https://code.claude.com/docs/en/terminal-config#configure-tmux
+    run_as_user tee -a "$tmux_conf" > /dev/null << 'TMUX_EOF'
+
+# === Raspberry Pi Setup Script Additions ===
+# Let Claude Code's desktop notifications reach the outer terminal
+set -g allow-passthrough on
+set -g focus-events on
+# Let Claude Code tell Shift+Enter (new line) from Enter (submit)
+set -s extended-keys on
+set -as terminal-features 'xterm*:extkeys'
+# === End Raspberry Pi Setup Script Additions ===
+TMUX_EOF
+    log_success ".tmux.conf configured"
+
+    # A running server only reads the file when told to
+    if run_as_user tmux list-sessions &>/dev/null; then
+        if run_as_user tmux source-file "$tmux_conf"; then
+            log_info "Loaded into the running tmux. Detach, attach again and restart Claude Code to use it"
+        else
+            log_warning "Could not load $tmux_conf into the running tmux. Check the file for errors"
+        fi
+    fi
 }
 
 # =============================================================================
@@ -1522,6 +1563,7 @@ show_summary() {
     echo "  Docker:       $(docker --version 2>/dev/null | cut -d' ' -f3 | tr -d ',' || echo 'Not found')"
     echo "  Gradle:       $("$TARGET_HOME/gradle/bin/gradle" --version 2>/dev/null | grep "^Gradle" | awk '{print $2}' || echo 'Not found')"
     echo "  Java:         $(java --version 2>/dev/null | head -1 || echo 'Not found')"
+    echo "  tmux:         $(tmux -V 2>/dev/null | cut -d' ' -f2 || echo 'Not found')"
     echo "  Claude Code:  $([[ -x "$TARGET_HOME/.local/bin/claude" ]] && echo 'Installed' || echo 'Not found')"
     echo ""
     echo "Configuration:"
@@ -1570,6 +1612,7 @@ main() {
     task_configure_ssh
     task_configure_sudo
     task_configure_bashrc
+    task_configure_tmux
     task_install_gitconfig
     task_install_service_manager
     task_install_docker
