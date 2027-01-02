@@ -423,24 +423,56 @@ task_install_packages() {
 # TASK: ENABLE RASPBERRY PI CONNECT LITE
 # =============================================================================
 
-# Takes the environment needed to reach the user's services
+# Runs rpi-connect as the given user, with the environment needed to reach
+# that user's services
+rpi_connect_as() {
+    local user="$1" runtime_dir
+    shift
+    runtime_dir="/run/user/$(id -u "$user")"
+    sudo -u "$user" timeout 30 env \
+        "XDG_RUNTIME_DIR=$runtime_dir" \
+        "DBUS_SESSION_BUS_ADDRESS=unix:path=$runtime_dir/bus" \
+        rpi-connect "$@" 2>&1 < /dev/null
+}
+
 rpi_connect_signed_in() {
     local status
-    status=$(run_as_user timeout 5 env "$@" rpi-connect status 2>&1 < /dev/null) || return 1
+    status=$(rpi_connect_as "$1" status) || return 1
     [[ "$status" == *"Signed in: yes"* ]]
+}
+
+# Connect should run as the target user only, so turn it off for other accounts
+rpi_connect_disable_others() {
+    local owner status
+    for owner in $(ps -C rpi-connectd -o user:32= | sort -u); do
+        if [[ "$owner" == "$TARGET_USER" || "$owner" == "root" ]]; then
+            continue
+        fi
+
+        status=$(rpi_connect_as "$owner" status) || status=""
+
+        # Don't cut off the only working remote access
+        if [[ "$status" == *"Signed in: yes"* ]] && ! rpi_connect_signed_in "$TARGET_USER"; then
+            log_warning "rpi-connect was left on for $owner, because $TARGET_USER is not signed in yet. Sign in as $TARGET_USER, then run this script again"
+            continue
+        fi
+
+        # This script may be running in one of those sessions
+        if [[ "$status" =~ \(([0-9]+)\ sessions?\ active\) && "${BASH_REMATCH[1]}" -gt 0 ]]; then
+            log_warning "rpi-connect was left on for $owner, because it has a remote session open. Close it, then run this script again over SSH"
+            continue
+        fi
+
+        if rpi_connect_as "$owner" off; then
+            log_success "rpi-connect turned off for $owner"
+        else
+            log_warning "Could not turn off rpi-connect for $owner. Log in as $owner and run 'rpi-connect off'"
+        fi
+    done
 }
 
 task_enable_rpi_connect() {
     log_task "Enabling Raspberry Pi Connect LITE"
-
-    # Connect links the Pi, not the user, so one account running it is enough
-    local owner
-    for owner in $(ps -C rpi-connectd -o user:32= | sort -u); do
-        if [[ "$owner" != "$TARGET_USER" && "$owner" != "root" ]]; then
-            log_info "rpi-connect already runs as $owner, skipping"
-            return
-        fi
-    done
 
     # Connect is a per-user service, so it needs the user's own systemd
     # instance. Lingering starts that now and keeps it running when logged out.
@@ -453,10 +485,6 @@ task_enable_rpi_connect() {
 
     local runtime_dir
     runtime_dir="/run/user/$(id -u "$TARGET_USER")"
-    local user_env=(
-        "XDG_RUNTIME_DIR=$runtime_dir"
-        "DBUS_SESSION_BUS_ADDRESS=unix:path=$runtime_dir/bus"
-    )
 
     local _
     for _ in {1..10}; do
@@ -464,12 +492,13 @@ task_enable_rpi_connect() {
         sleep 1
     done
 
-    if rpi_connect_signed_in "${user_env[@]}"; then
+    if rpi_connect_signed_in "$TARGET_USER"; then
         log_skip "rpi-connect is on and signed in"
+        rpi_connect_disable_others
         return
     fi
 
-    if ! run_as_user timeout 30 env "${user_env[@]}" rpi-connect on < /dev/null; then
+    if ! rpi_connect_as "$TARGET_USER" on; then
         log_warning "Could not enable rpi-connect. Log in as $TARGET_USER and run 'rpi-connect on'"
         return
     fi
@@ -479,13 +508,15 @@ task_enable_rpi_connect() {
     # running, so give it time before asking for a manual sign-in
     log_info "Waiting up to 30 seconds for rpi-connect to sign in..."
     for _ in {1..10}; do
-        if rpi_connect_signed_in "${user_env[@]}"; then
+        if rpi_connect_signed_in "$TARGET_USER"; then
             log_success "rpi-connect is signed in"
+            rpi_connect_disable_others
             return
         fi
         sleep 3
     done
     log_warning "rpi-connect is not signed in. Run 'rpi-connect signin' as $TARGET_USER (without sudo)"
+    rpi_connect_disable_others
 }
 
 # =============================================================================
@@ -982,10 +1013,8 @@ system_check() {
     echo ""
 
     # rpi-connect status check
-    # Another account may be the one running it, so check that one if so
-    local connect_user connect_dir
-    connect_user=$(ps -C rpi-connectd -o user:32= | awk -v me="$USER" '$1 != me && $1 != "root" {print $1; exit}')
-    connect_user=${connect_user:-$USER}
+    local connect_user="$USER"
+    local connect_dir
     connect_dir="/run/user/$(id -u "$connect_user")"
 
     log_action "Checking rpi-connect status for $connect_user"

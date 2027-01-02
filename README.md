@@ -32,7 +32,7 @@ curl -fsSL https://raw.githubusercontent.com/0x4d616e6e79/setup/master/setup.sh 
 | **SSH** | Key-only authentication, root login disabled, empty passwords disabled |
 | **Security** | Sudo requires password (skipped if your account has none) |
 | **Interfaces** | SSH enabled; SPI, I2C, Serial, 1-Wire disabled |
-| **Raspberry Pi Connect** | Connect Lite enabled for your user, kept running when logged out |
+| **Raspberry Pi Connect** | Connect Lite enabled for the user running the script, kept running when logged out, and turned off for other accounts |
 | **Docker** | Installed and configured, user added to docker group |
 | **Gradle** | Latest version installed to ~/gradle |
 | **Claude Code** | Installed via official installer |
